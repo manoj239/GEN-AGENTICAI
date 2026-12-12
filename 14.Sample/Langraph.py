@@ -1,14 +1,31 @@
+from typing import TypedDict, Optional, List
+from langgraph.graph import StateGraph, END
+from langgraph.checkpoint.memory import MemorySaver
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_core.messages import SystemMessage, HumanMessage
 import os
 import time
 import random
 import functools
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
-from typing import TypedDict, Optional, List
 
-from langgraph.graph import StateGraph, END
-from langgraph.checkpoint.memory import MemorySaver
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_core.messages import SystemMessage, HumanMessage
+# =====================================
+# STATE  (shared across all agents)
+# =====================================
+class IncidentState(TypedDict, total=False):
+    incident_id: str
+    incident_data: dict
+    diagnostic_output: str
+    health_analysis: str
+    rca: str
+    recommended_steps: str
+    approval: str
+    remediation: str
+    # resilience bookkeeping
+    status: str              # running | completed | failed | aborted
+    failed_node: str
+    errors: List[str]
+    tool_calls: int
 
 # =====================================
 # RESILIENCE CONFIG
@@ -27,17 +44,13 @@ RECURSION_LIMIT = 25            # LangGraph super-step limit (loop guard)
 class BudgetExceeded(Exception):
     """Raised when the run exceeds its tool-call budget."""
 
-
 class NodeFailure(Exception):
     """Raised when a node exhausts its retries."""
-
 
 # =====================================
 # RETRY + TIMEOUT WRAPPER
 # =====================================
-
 _executor = ThreadPoolExecutor(max_workers=4)
-
 
 def resilient(timeout: int, retries: int = MAX_RETRIES, retry_on=(Exception,)):
     """Run a callable with a hard timeout and bounded exponential-backoff retries."""
@@ -146,27 +159,6 @@ def run_diagnostics(asset: str) -> str:
         f"ssh {asset}: connection refused | "
         f"logs: Apache exited with code 1"
     )
-
-
-# =====================================
-# STATE  (shared across all agents)
-# =====================================
-
-class IncidentState(TypedDict, total=False):
-    incident_id: str
-    incident_data: dict
-    diagnostic_output: str
-    health_analysis: str
-    rca: str
-    recommended_steps: str
-    approval: str
-    remediation: str
-    # resilience bookkeeping
-    status: str              # running | completed | failed | aborted
-    failed_node: str
-    errors: List[str]
-    tool_calls: int
-
 
 # =====================================
 # AGENT 1 - TRIAGE
@@ -299,10 +291,32 @@ def failure_handler(state: IncidentState):
 # =====================================
 # GRAPH
 # =====================================
+builder = StateGraph(IncidentState)
+builder.add_node("triage", triage_agent)
+builder.add_node("cmd_log",command_executor_agent)
+builder.add_node("diagnostic",diagnostic_agent)
+builder.add_node("rca",rca_agent)
+builder.add_node("remediation",remediation_agent)
+builder.add_node("execute", execute_remediation)
+builder.set_entry_point("triage")
+builder.add_edge("triage","cmd_log")
+builder.add_edge("cmd_log","diagnostic")
+builder.add_edge("diagnostic","rca")
+builder.add_conditional_edges("rca",need_remediation,{"remediation": "remediation","end": END})
+builder.add_conditional_edges("remediation",approval_router,
+    {
+        "execute": "execute",
+        "end": END
+    }
+)
+builder.add_edge("execute",END)
+memory = MemorySaver()
+graph = builder.compile(checkpointer=memory)
+
+"""
 
 memory = MemorySaver()
 builder = StateGraph(IncidentState)
-
 builder.add_node("triage", triage_agent)
 builder.add_node("cmd_log", command_executor_agent)
 builder.add_node("diagnostic", diagnostic_agent)
@@ -365,7 +379,7 @@ if __name__ == "__main__":
     for k, v in final_state.items():
         print(f"{k}: {v}")
 
-"""
+
 Describe an agent system you shipped to production. What broke, and what did you change?
 I worked on a LangGraph-based multi-agent infrastructure incident investigation and remediation 
 workflow. It used multiple agents for triage, diagnostics, RCA, RAG-based runbook retrieval, and 
@@ -374,26 +388,3 @@ retrieval of relevant runbook context for some queries, so we improved the retri
 hybrid search, reranking, and retrieval-quality evaluation to make the agent responses more
 reliable.
 """
-
-builder = StateGraph(IncidentState)
-builder.add_node("triage", triage_agent)
-builder.add_node("cmd_log",command_executor_agent)
-builder.add_node("diagnostic",diagnostic_agent)
-builder.add_node("rca",rca_agent)
-builder.add_node("remediation",remediation_agent)
-builder.add_node("execute", execute_remediation)
-builder.set_entry_point("triage")
-builder.add_edge("triage","cmd_log")
-builder.add_edge("cmd_log","diagnostic")
-builder.add_edge("diagnostic","rca")
-builder.add_conditional_edges("rca",need_remediation,{"remediation": "remediation","end": END})
-builder.add_conditional_edges("remediation",approval_router,
-    {
-        "execute": "execute",
-        "end": END
-    }
-)
-
-builder.add_edge("execute",END)
-memory = MemorySaver()
-graph = builder.compile(checkpointer=memory)

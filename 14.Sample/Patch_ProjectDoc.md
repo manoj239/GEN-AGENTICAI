@@ -744,3 +744,5 @@ back to a deterministic rule and the compliance agent emits a raw audit record.
 **Q20. How do you observe/monitor this workflow in production?**
 LangSmith (or OpenTelemetry) traces on every node; structured logs including `thread_id`, agent name, tool name, and latency; metrics on approval latency, remediation success rate, and validation failure rate; alerts on any workflow stuck at approval for >24h or any validation failure.
 
+
+

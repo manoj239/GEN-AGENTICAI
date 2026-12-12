@@ -109,7 +109,7 @@ agent's recommendations.
                           v
         +--------------------------------------+
         |            Triage Agent              |
-        |   POC: Excel  /  Prod: ServiceNow    |
+        |          Prod: ServiceNow    
         +--------------------------------------+
                           |
                           v
@@ -214,40 +214,7 @@ agent's recommendations.
 | `MAX_TOOL_CALLS` | 12 | Hard tool-call budget for the whole run |
 | `RECURSION_LIMIT` | 25 | LangGraph super-step limit (runaway-loop guard) |
 
-**Mechanisms:**
 
-1. **`@resilient(timeout, retries)`** — wraps every tool and LLM call. Submits
-   the call to a thread pool and enforces a hard timeout, retries with
-   exponential backoff + jitter, and raises `NodeFailure` when attempts are
-   exhausted. `max_retries=0` is set on the LLM client so retries are owned in
-   one place (no hidden retry multiplication).
-2. **`@guarded_node(name)`** — wraps every agent. Catches `NodeFailure`,
-   `BudgetExceeded`, `KeyError`, `ValueError`; writes `status="failed"`,
-   `failed_node`, and an `errors[]` entry into state instead of crashing the
-   graph. If the run is already failed/aborted the node is a no-op.
-3. **Tool-call budget** — `charge_tool_call()` increments `state["tool_calls"]`
-   and raises `BudgetExceeded` past `MAX_TOOL_CALLS`. This is the "max tool
-   call limit" that stops cost/loop blowups.
-4. **Termination conditions** — the run ends when: all nodes complete
-   (`status="completed"`), remediation is not needed, the human denies,
-   HITL times out (`status="aborted"`, fail-safe = no change), a node fails
-   (`status="failed"` → `failure` node), the tool budget is exhausted, or
-   LangGraph's `recursion_limit` trips.
-5. **Failure handler node** — terminal node that marks remediation as
-   `"NOT EXECUTED - escalated to human on-call"` so a failed run is explicit
-   and auditable rather than silently empty.
-6. **Checkpoint fallback** — `graph.invoke` is wrapped in try/except; on an
-   unexpected abort the last good checkpoint is read with
-   `graph.get_state(config).values`.
-
-**Validation / fail-fast:** the ServiceNow tool validates required fields
-(`severity`, `asset`) and `call_llm` rejects empty LLM responses — both are
-retryable errors rather than bad data flowing downstream.
-
-**Fail-safe default:** every ambiguous outcome (timeout, failure, no answer)
-resolves to *do not execute the change*.
-
----
 
 ## 6. Agents
 
@@ -266,71 +233,6 @@ part of the design but not present in the POC file.)*
 
 ---
 uptime, free -h, df -h,systemctl status apache2, journalctl -u apache2 --since "2 hours ago",journalctl -p err --since "2 hours ago"
-## 7. RAG Implementation
-
-
-**Ingestion**
-- Sources: Runbooks, SOPs, Knowledge Base articles, SharePoint pages.
-- Loaders per source type (PDF, DOCX, HTML, SharePoint API).
-- Metadata captured: source, doc id, section, incident type, asset type,
-  last-updated timestamp.
-
-**Chunking**
-- Text-splitter per doc type (recursive character or section-aware for
-  runbooks).
-- Typical target: 500–1000 tokens with 10–15% overlap.
-- Keep procedure steps in the same chunk when possible.
-
-**Embeddings**
-- A production-grade embedding model (e.g., OpenAI `text-embedding-3-*` or an
-  in-house model).
-- Store embeddings alongside metadata.
-
-**Vector Database**
-- Any managed or self-hosted store (e.g., PGVector, FAISS, Pinecone,
-  Elastic/OpenSearch).
-- Not chosen in the POC.
-
-**Retrieval**
-- Query built from `incident_data` + `health_analysis` (asset type, incident
-  type, symptoms, key log lines).
-- Top-k semantic search filtered by metadata (e.g., matching asset type or
-  service).
-
-**Reranking**
-- Cross-encoder reranker to lift the most relevant runbook chunk to the top
-  before the LLM composes the RCA.
-- Optional in POC; recommended in production.
-
-**Hybrid retrieval (optional)**
-- BM25 + dense retrieval to catch exact runbook titles and command-name
-  matches that pure dense retrieval can miss.
-
-**Retrieval architecture (target):**
-
-```
-incident_data + health_analysis + key log lines
-        │
-        ▼
-     Query builder
-        │
-        ▼
- ┌───────────────┐   ┌───────────────┐
- │ BM25 (hybrid) │ + │ Dense vector  │
- └───────────────┘   └───────────────┘
-        │                    │
-        └─────────┬──────────┘
-                  ▼
-             Fusion / Rerank
-                  ▼
-        Top runbook / SOP chunks
-                  ▼
-     RCA / Analysis Agent (LLM)
-                  ▼
-     rca + recommended_steps in state
-```
-
----
 
 ## 8. LangGraph Implementation
 
@@ -1396,3 +1298,38 @@ The VM incident workflow is implemented as a stateful LangGraph pipeline. An inc
 Each incident has an isolated thread and durable state, and production would use PostgreSQL checkpointing. We use retries only for transient errors, with exponential backoff and jitter, circuit breakers around unhealthy external services, and idempotency around mutating operations. LangSmith provides AI-level tracing while OpenTelemetry covers the end-to-end system. Cost is controlled by filtering raw telemetry before LLM calls, retrieving only relevant RAG chunks, caching embeddings, and sending each agent only the state it needs.”
 
 I separate reasoning, orchestration and execution. LangGraph owns durable workflow state and routing, RAG provides approved runbook context, and LLMs are used only for interpretation and reasoning. External tools collect evidence and perform changes. Production workflows use PostgreSQL checkpointing, each execution is isolated by tenant, incident and run ID, and remediation requires explicit validated approval. Mutating operations are idempotent and followed by verification. I use retries with exponential backoff and jitter for transient failures, circuit breakers for unhealthy MCP services, LangSmith for AI traces and OpenTelemetry for platform observability. For deployment I'd start with ECS Fargate and scale workers using queue depth, latency and workload signals. Finally, I measure token usage per agent and optimize context and model selection rather than blindly reducing agent count.
+
+**Mechanisms:**
+
+1. **`@resilient(timeout, retries)`** — wraps every tool and LLM call. Submits
+   the call to a thread pool and enforces a hard timeout, retries with
+   exponential backoff + jitter, and raises `NodeFailure` when attempts are
+   exhausted. `max_retries=0` is set on the LLM client so retries are owned in
+   one place (no hidden retry multiplication).
+2. **`@guarded_node(name)`** — wraps every agent. Catches `NodeFailure`,
+   `BudgetExceeded`, `KeyError`, `ValueError`; writes `status="failed"`,
+   `failed_node`, and an `errors[]` entry into state instead of crashing the
+   graph. If the run is already failed/aborted the node is a no-op.
+3. **Tool-call budget** — `charge_tool_call()` increments `state["tool_calls"]`
+   and raises `BudgetExceeded` past `MAX_TOOL_CALLS`. This is the "max tool
+   call limit" that stops cost/loop blowups.
+4. **Termination conditions** — the run ends when: all nodes complete
+   (`status="completed"`), remediation is not needed, the human denies,
+   HITL times out (`status="aborted"`, fail-safe = no change), a node fails
+   (`status="failed"` → `failure` node), the tool budget is exhausted, or
+   LangGraph's `recursion_limit` trips.
+5. **Failure handler node** — terminal node that marks remediation as
+   `"NOT EXECUTED - escalated to human on-call"` so a failed run is explicit
+   and auditable rather than silently empty.
+6. **Checkpoint fallback** — `graph.invoke` is wrapped in try/except; on an
+   unexpected abort the last good checkpoint is read with
+   `graph.get_state(config).values`.
+
+**Validation / fail-fast:** the ServiceNow tool validates required fields
+(`severity`, `asset`) and `call_llm` rejects empty LLM responses — both are
+retryable errors rather than bad data flowing downstream.
+
+**Fail-safe default:** every ambiguous outcome (timeout, failure, no answer)
+resolves to *do not execute the change*.
+
+---
